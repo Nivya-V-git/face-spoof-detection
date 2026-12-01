@@ -1,188 +1,618 @@
+
 from flask import Flask, render_template, Response, jsonify
 import cv2
 import numpy as np
-from tensorflow.keras.models import load_model
-from collections import deque
 import threading
 import time
 
-app = Flask(__name__)
-model = load_model("model/model.h5")
+from collections import deque
+from pathlib import Path
+from tensorflow.keras.models import load_model
 
-# DNN Face Detector
-prototxt = "face_detection_files/deploy.prototxt"
-caffemodel = "face_detection_files/res10_300x300_ssd_iter_140000.caffemodel"
-net = cv2.dnn.readNetFromCaffe(prototxt, caffemodel)
+
+# --------------------------------------------------
+# 1. APPLICATION CONFIGURATION
+# --------------------------------------------------
+
+app = Flask(__name__)
+
+BASE_DIR = Path(__file__).resolve().parent
+
+MODEL_PATH = BASE_DIR / "model" / "model.h5"
+
+PROTOTXT_PATH = (
+    BASE_DIR / "face_detection_files" / "deploy.prototxt"
+)
+
+CAFFEMODEL_PATH = (
+    BASE_DIR / "face_detection_files"
+    / "res10_300x300_ssd_iter_140000.caffemodel"
+)
+
+# Check required files before starting the application
+for required_file in [
+    MODEL_PATH,
+    PROTOTXT_PATH,
+    CAFFEMODEL_PATH
+]:
+    if not required_file.exists():
+        raise FileNotFoundError(
+            f"Required file not found: {required_file}"
+        )
+
+# Load trained MobileNetV2 model
+model = load_model(str(MODEL_PATH))
+
+# Load OpenCV DNN face detector
+face_net = cv2.dnn.readNetFromCaffe(
+    str(PROTOTXT_PATH),
+    str(CAFFEMODEL_PATH)
+)
+
+
+# --------------------------------------------------
+# 2. THRESHOLDS AND TEMPORAL SETTINGS
+# --------------------------------------------------
+
+FACE_CONFIDENCE_THRESHOLD = 0.5
+
+MODEL_THRESHOLD = 0.5
+TEXTURE_THRESHOLD = 15.0
+GLARE_THRESHOLD = 3.0
+
+GLARE_PIXEL_THRESHOLD = 200
+
+PREDICTION_HISTORY_SIZE = 15
+DECISION_HISTORY_SIZE = 5
+
+FRAME_WIDTH = 300
+FRAME_HEIGHT = 300
+
+FACE_INPUT_SIZE = 224
+TEXTURE_INPUT_SIZE = 200
+
+
+# --------------------------------------------------
+# 3. SHARED STATUS
+# --------------------------------------------------
 
 status_lock = threading.Lock()
+
 latest_status = {
     "label": "Detecting...",
     "confidence": 0.0,
     "glare_percent": 0.0,
     "texture": 0.0,
-    "motion": 0.0,
-    "suggestion": "Align your face"
+    "suggestion": "Align your face with the camera"
 }
+
 
 def update_status(new_status):
     global latest_status
-    with status_lock:
-        latest_status = new_status
 
-def glare_detection(face_roi):
-    gray = cv2.cvtColor(face_roi, cv2.COLOR_BGR2GRAY)
-    overexposed = np.sum(gray > 200)
-    total = gray.size
-    return (overexposed / total) * 100
+    with status_lock:
+        latest_status = new_status.copy()
+
+
+# --------------------------------------------------
+# 4. FACE PREPROCESSING
+# --------------------------------------------------
+
+def preprocess_face(face_roi):
+
+    # OpenCV uses BGR; convert to RGB for model input
+    face_rgb = cv2.cvtColor(
+        face_roi,
+        cv2.COLOR_BGR2RGB
+    )
+
+    # Resize to MobileNetV2 input dimensions
+    face_resized = cv2.resize(
+        face_rgb,
+        (FACE_INPUT_SIZE, FACE_INPUT_SIZE)
+    )
+
+    # Normalize pixel values to [0, 1]
+    face_normalized = (
+        face_resized.astype(np.float32) / 255.0
+    )
+
+    return np.expand_dims(face_normalized, axis=0)
+
+
+# --------------------------------------------------
+# 5. TEXTURE ANALYSIS
+# --------------------------------------------------
 
 def texture_variance(face_roi):
-    gray = cv2.cvtColor(face_roi, cv2.COLOR_BGR2GRAY)
-    gray_resized = cv2.resize(gray, (200, 200))
-    return cv2.Laplacian(gray_resized, cv2.CV_64F).var()
 
-def preprocess_face(face):
-    face = cv2.resize(face, (224, 224))
-    face = face / 255.0
-    return face
+    gray = cv2.cvtColor(
+        face_roi,
+        cv2.COLOR_BGR2GRAY
+    )
+
+    gray_resized = cv2.resize(
+        gray,
+        (TEXTURE_INPUT_SIZE, TEXTURE_INPUT_SIZE)
+    )
+
+    laplacian = cv2.Laplacian(
+        gray_resized,
+        cv2.CV_64F
+    )
+
+    texture_score = laplacian.var()
+
+    return float(texture_score)
+
+
+# --------------------------------------------------
+# 6. GLARE DETECTION
+# --------------------------------------------------
+
+def glare_detection(face_roi):
+
+    gray = cv2.cvtColor(
+        face_roi,
+        cv2.COLOR_BGR2GRAY
+    )
+
+    overexposed_pixels = np.sum(
+        gray > GLARE_PIXEL_THRESHOLD
+    )
+
+    total_pixels = gray.size
+
+    if total_pixels == 0:
+        return 0.0
+
+    glare_percentage = (
+        overexposed_pixels / total_pixels
+    ) * 100.0
+
+    return float(glare_percentage)
+
+
+# --------------------------------------------------
+# 7. USER-FACING SUGGESTIONS
+# --------------------------------------------------
+
+def generate_suggestion(
+    face_roi,
+    final_label,
+    smoothed_probability,
+    texture_score,
+    glare_percentage
+):
+
+    gray = cv2.cvtColor(
+        face_roi,
+        cv2.COLOR_BGR2GRAY
+    )
+
+    brightness = float(np.mean(gray))
+
+    if brightness < 50:
+        return "Improve lighting"
+
+    if brightness > 220:
+        return "Reduce overexposure"
+
+    if glare_percentage >= GLARE_THRESHOLD:
+        return "Avoid bright reflections"
+
+    if (
+        texture_score <= TEXTURE_THRESHOLD
+        and final_label == "SPOOF"
+    ):
+        return "Move closer to the camera"
+
+    if 0.4 <= smoothed_probability <= 0.6:
+        return "Hold steady and look directly at the camera"
+
+    if final_label == "REAL":
+        return "Authentic face detected"
+
+    return "One or more liveness checks failed"
+
+
+# --------------------------------------------------
+# 8. STRICT MULTI-CUE FUSION
+# --------------------------------------------------
+
+def fusion_decision(
+    model_probability,
+    texture_score,
+    glare_percentage
+):
+
+    model_is_real = (
+        model_probability > MODEL_THRESHOLD
+    )
+
+    texture_is_real = (
+        texture_score > TEXTURE_THRESHOLD
+    )
+
+    glare_is_acceptable = (
+        glare_percentage < GLARE_THRESHOLD
+    )
+
+    # Strict logical AND:
+    # All three cues must indicate REAL
+
+    if (
+        model_is_real
+        and texture_is_real
+        and glare_is_acceptable
+    ):
+        return "REAL"
+
+    return "SPOOF"
+
+
+# --------------------------------------------------
+# 9. REAL-TIME WEBCAM PROCESSING
+# --------------------------------------------------
 
 def generate_frames():
+
     camera = cv2.VideoCapture(0)
-    pred_buffer = deque(maxlen=30)
-    decision_buffer = deque(maxlen=5)
-    prev_gray_frame = None
 
-    TEXTURE_THRESH = 15
-    GLARE_THRESH = 3.0
-    MOTION_THRESH = 1.5  # kept for debug but not used in fusion
+    if not camera.isOpened():
 
-    frame_count = 0
-    while True:
-        success, frame = camera.read()
-        if not success:
-            break
-        frame_count += 1
-
-        # Global motion detection (only for display, not used in fusion)
-        current_gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        current_resized = cv2.resize(current_gray, (320, 240))
-        motion_score = 0.0
-        has_motion = False
-        if prev_gray_frame is not None:
-            diff = cv2.absdiff(current_resized, prev_gray_frame)
-            motion_score = np.mean(diff)
-            has_motion = motion_score > MOTION_THRESH
-        prev_gray_frame = current_resized
-
-        # DNN face detection
-        (h, w) = frame.shape[:2]
-        blob = cv2.dnn.blobFromImage(cv2.resize(frame, (300, 300)), 1.0,
-                                     (300, 300), (104.0, 177.0, 123.0))
-        net.setInput(blob)
-        detections = net.forward()
-
-        current_status = {
-            "label": "No face",
+        update_status({
+            "label": "Camera unavailable",
             "confidence": 0.0,
             "glare_percent": 0.0,
             "texture": 0.0,
-            "motion": motion_score,
-            "suggestion": "Show your face"
-        }
+            "suggestion": "Check your webcam connection"
+        })
 
-        for i in range(0, detections.shape[2]):
-            detection_conf = detections[0, 0, i, 2]
-            if detection_conf > 0.5:
-                box = detections[0, 0, i, 3:7] * np.array([w, h, w, h])
-                (x, y, x2, y2) = box.astype("int")
+        camera.release()
+        return
+
+    # Temporal smoothing: last 15 predictions
+    prediction_buffer = deque(
+        maxlen=PREDICTION_HISTORY_SIZE
+    )
+
+    # Majority voting: last 5 fusion decisions
+    decision_buffer = deque(
+        maxlen=DECISION_HISTORY_SIZE
+    )
+
+    try:
+
+        while True:
+
+            success, frame = camera.read()
+
+            if not success:
+                update_status({
+                    "label": "Camera error",
+                    "confidence": 0.0,
+                    "glare_percent": 0.0,
+                    "texture": 0.0,
+                    "suggestion": "Check your webcam"
+                })
+                break
+
+            height, width = frame.shape[:2]
+
+            # --------------------------------------
+            # FACE DETECTION USING OPENCV DNN
+            # --------------------------------------
+
+            resized_frame = cv2.resize(
+                frame,
+                (FRAME_WIDTH, FRAME_HEIGHT)
+            )
+
+            blob = cv2.dnn.blobFromImage(
+                resized_frame,
+                1.0,
+                (FRAME_WIDTH, FRAME_HEIGHT),
+                (104.0, 177.0, 123.0)
+            )
+
+            face_net.setInput(blob)
+
+            detections = face_net.forward()
+
+            # Select the highest-confidence detected face
+            best_detection = None
+            best_confidence = 0.0
+
+            for i in range(detections.shape[2]):
+
+                detection_confidence = float(
+                    detections[0, 0, i, 2]
+                )
+
+                if (
+                    detection_confidence
+                    > FACE_CONFIDENCE_THRESHOLD
+                    and detection_confidence
+                    > best_confidence
+                ):
+
+                    best_confidence = detection_confidence
+                    best_detection = detections[0, 0, i, 3:7]
+
+            # --------------------------------------
+            # NO FACE DETECTED
+            # --------------------------------------
+
+            if best_detection is None:
+
+                prediction_buffer.clear()
+                decision_buffer.clear()
+
+                current_status = {
+                    "label": "No face",
+                    "confidence": 0.0,
+                    "glare_percent": 0.0,
+                    "texture": 0.0,
+                    "suggestion": "Show your face to the camera"
+                }
+
+                update_status(current_status)
+
+                cv2.putText(
+                    frame,
+                    "No face detected",
+                    (20, 40),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.8,
+                    (0, 0, 255),
+                    2
+                )
+
+            else:
+
+                # ----------------------------------
+                # FACE REGION EXTRACTION
+                # ----------------------------------
+
+                box = best_detection * np.array([
+                    width,
+                    height,
+                    width,
+                    height
+                ])
+
+                x, y, x2, y2 = box.astype(int)
+
+                # Expand bounding box by 10 pixels
                 x = max(0, x - 10)
                 y = max(0, y - 10)
-                x2 = min(w, x2 + 10)
-                y2 = min(h, y2 + 10)
+
+                x2 = min(width, x2 + 10)
+                y2 = min(height, y2 + 10)
 
                 face_roi = frame[y:y2, x:x2]
+
                 if face_roi.size == 0:
                     continue
 
-                # Model prediction
-                proc_face = preprocess_face(face_roi)
-                input_face = np.reshape(proc_face, (1, 224, 224, 3))
-                pred = model.predict(input_face, verbose=0)[0][0]
-                pred_buffer.append(pred)
-                smoothed_pred = sum(pred_buffer) / len(pred_buffer)
-                confidence = smoothed_pred if smoothed_pred > 0.5 else 1 - smoothed_pred
-                model_label = "REAL" if smoothed_pred > 0.5 else "SPOOF"
+                # ----------------------------------
+                # MOBILE NET V2 PREDICTION
+                # ----------------------------------
 
-                # Texture
-                texture_score = texture_variance(face_roi)
-                is_textured = texture_score > TEXTURE_THRESH
+                model_input = preprocess_face(face_roi)
 
-                # Glare
-                glare_pct = glare_detection(face_roi)
-                has_glare = glare_pct > GLARE_THRESH
+                prediction = model.predict(
+                    model_input,
+                    verbose=0
+                )
 
-                # ---- Debug print ----
-                print(f"[Frame {frame_count}] Model: {model_label} (conf={confidence:.3f}) | "
-                      f"Tex: {texture_score:.1f} ({is_textured}) | "
-                      f"Glare: {glare_pct:.1f}% ({has_glare}) | "
-                      f"Motion: {motion_score:.2f} ({has_motion})")
+                # Paper defines sigmoid output as
+                # probability of REAL
+                model_probability = float(
+                    prediction[0][0]
+                )
 
-                # ---- Stricter Fusion Decision (motion not used as escape) ----
-                if confidence > 0.85:
-                    final_label = model_label
-                    suggestion = f"High conf ({confidence:.2f})"
-                elif model_label == "REAL" and (is_textured and not has_glare):
-                    final_label = "REAL"
-                    suggestion = "Texture+glare OK"
-                else:
-                    final_label = "SPOOF"
-                    suggestion = "Texture/glare fail"
+                # Average the last 15 predictions
+                prediction_buffer.append(
+                    model_probability
+                )
 
-                # Majority voting over last 5 decisions
-                decision_buffer.append(final_label)
-                if len(decision_buffer) == 5:
+                smoothed_probability = float(
+                    np.mean(prediction_buffer)
+                )
+
+                model_confidence = max(
+                    smoothed_probability,
+                    1.0 - smoothed_probability
+                )
+
+                model_label = (
+                    "REAL"
+                    if smoothed_probability > MODEL_THRESHOLD
+                    else "SPOOF"
+                )
+
+                # ----------------------------------
+                # TEXTURE ANALYSIS
+                # ----------------------------------
+
+                texture_score = texture_variance(
+                    face_roi
+                )
+
+                # ----------------------------------
+                # GLARE DETECTION
+                # ----------------------------------
+
+                glare_percentage = glare_detection(
+                    face_roi
+                )
+
+                # ----------------------------------
+                # THREE-CUE FUSION
+                # ----------------------------------
+
+                fusion_label = fusion_decision(
+                    smoothed_probability,
+                    texture_score,
+                    glare_percentage
+                )
+
+                # ----------------------------------
+                # MAJORITY VOTING
+                # ----------------------------------
+
+                decision_buffer.append(fusion_label)
+
+                final_label = fusion_label
+
+                if len(decision_buffer) == DECISION_HISTORY_SIZE:
+
                     real_votes = decision_buffer.count("REAL")
                     spoof_votes = decision_buffer.count("SPOOF")
+
                     if real_votes > spoof_votes:
                         final_label = "REAL"
+
                     elif spoof_votes > real_votes:
                         final_label = "SPOOF"
-                    # else tie -> keep current
 
-                color = (0, 255, 0) if final_label == "REAL" else (0, 0, 255)
+                    # On a tie, retain current fusion decision
+
+                # ----------------------------------
+                # USER SUGGESTION
+                # ----------------------------------
+
+                suggestion = generate_suggestion(
+                    face_roi,
+                    final_label,
+                    smoothed_probability,
+                    texture_score,
+                    glare_percentage
+                )
+
+                # ----------------------------------
+                # UPDATE STATUS
+                # ----------------------------------
 
                 current_status = {
                     "label": final_label,
-                    "confidence": float(round(confidence, 3)),
-                    "glare_percent": float(round(glare_pct, 1)),
-                    "texture": float(round(texture_score, 1)),
-                    "motion": float(round(motion_score, 1)),
+                    "confidence": round(
+                        model_confidence, 3
+                    ),
+                    "glare_percent": round(
+                        glare_percentage, 2
+                    ),
+                    "texture": round(
+                        texture_score, 2
+                    ),
                     "suggestion": suggestion
                 }
 
-                cv2.rectangle(frame, (x, y), (x2, y2), color, 2)
-                cv2.putText(frame, f"{final_label} (conf:{confidence:.2f})",
-                            (x, y-10), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
+                update_status(current_status)
 
-        update_status(current_status)
+                # ----------------------------------
+                # DRAW RESULT ON VIDEO FRAME
+                # ----------------------------------
 
-        ret, buffer = cv2.imencode('.jpg', frame)
-        frame = buffer.tobytes()
-        yield (b'--frame\r\nContent-Type: image/jpeg\r\n\r\n' + frame + b'\r\n')
+                color = (
+                    (0, 255, 0)
+                    if final_label == "REAL"
+                    else (0, 0, 255)
+                )
 
-    camera.release()
+                cv2.rectangle(
+                    frame,
+                    (x, y),
+                    (x2, y2),
+                    color,
+                    2
+                )
 
-@app.route('/')
+                cv2.putText(
+                    frame,
+                    f"{final_label} | Confidence: "
+                    f"{model_confidence * 100:.1f}%",
+                    (x, max(y - 10, 20)),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.6,
+                    color,
+                    2
+                )
+
+                # Debug information
+                print(
+                    f"Model: {model_label} | "
+                    f"Probability: {smoothed_probability:.3f} | "
+                    f"Texture: {texture_score:.2f} | "
+                    f"Glare: {glare_percentage:.2f}% | "
+                    f"Fusion: {fusion_label} | "
+                    f"Final: {final_label}"
+                )
+
+            # --------------------------------------
+            # STREAM VIDEO FRAME
+            # --------------------------------------
+
+            encoded, buffer = cv2.imencode(
+                ".jpg",
+                frame
+            )
+
+            if not encoded:
+                continue
+
+            frame_bytes = buffer.tobytes()
+
+            yield (
+                b"--frame\r\n"
+                b"Content-Type: image/jpeg\r\n\r\n"
+                + frame_bytes
+                + b"\r\n"
+            )
+
+    finally:
+        camera.release()
+
+
+# --------------------------------------------------
+# 10. FLASK ROUTES
+# --------------------------------------------------
+
+@app.route("/")
 def index():
-    return render_template('index.html')
 
-@app.route('/video')
+    return render_template("index.html")
+
+
+@app.route("/video")
 def video():
-    return Response(generate_frames(), mimetype='multipart/x-mixed-replace; boundary=frame')
 
-@app.route('/get_status')
+    return Response(
+        generate_frames(),
+        mimetype=(
+            "multipart/x-mixed-replace; boundary=frame"
+        )
+    )
+
+
+@app.route("/get_status")
 def get_status():
-    with status_lock:
-        return jsonify(latest_status)
 
-if __name__ == '__main__':
-    app.run(debug=True, threaded=True)
+    with status_lock:
+        return jsonify(latest_status.copy())
+
+
+# --------------------------------------------------
+# 11. APPLICATION ENTRY POINT
+# --------------------------------------------------
+
+if __name__ == "__main__":
+
+    app.run(
+        host="127.0.0.1",
+        port=5000,
+        debug=False,
+        threaded=True
+    )
